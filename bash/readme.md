@@ -223,13 +223,37 @@ pi --help                  # Forward arguments to Pi
 pi shell                   # Open Bash inside the mounted project
 pi shell -lc 'pwd'         # Pass arguments to that Bash
 pi list                    # Formatted package listing
+pi force-remove example-a1b2c # Remove a confirmed orphan workspace
 ```
 
-`pi` aliases `pi-sandbox-incus-shared`. It uses the existing Incus instance
-`pi-sandbox`, starting it if necessary. The current directory is resolved to an
-absolute path and mounted read-write at `/ws/<safe-project-name>-<hash>` using
-a shifted disk device named `piw-<safe-project-name>-<hash>`. The hash is the
-first five characters of the path's SHA-256 checksum.
+`pi` aliases `pi-sandbox-incus-shared`. It uses the existing local Incus instance
+`local:pi-sandbox`, starting it if necessary. The current directory is resolved
+to an absolute path and mounted read-write at `/ws/<safe-project-name>-<hash>`
+using a disk device named `piw-<safe-project-name>-<hash>` with `shift=false`.
+The hash is the first five characters of the path's SHA-256 checksum.
+
+Pi runs as root inside an unprivileged container whose root UID/GID are mapped
+to the regular host user. Configure that fixed identity once with
+[`pi/configure-incus-user.sh`](../pi/configure-incus-user.sh), following the
+[setup and migration guide](../pi/README.md#10-configure-the-host-user).
+Existing instances need the migration before the updated launcher can be used.
+The setup and launcher always target the local daemon, regardless of the default
+Incus remote.
+
+Setup validates the configured mapping, requires an unprivileged instance,
+refuses a legacy `workspace` device, and checks credential-device shifting.
+The launcher requires the current host UID and primary GID to match the active
+mapping read from `/proc/self/uid_map` and `/proc/self/gid_map` inside the
+container. Both refuse root or `sudo` invocation. The launcher never remaps an
+instance during a session. Use a normal login after joining
+`incus-admin`; a temporary `newgrp incus-admin` shell has a different primary GID.
+
+New files created as container root in the workspace belong to the mapped host
+user immediately. Existing files edited in place keep their owner; a replaced
+file gets the creator's owner, and setgid directories can determine its group.
+Pi cleanup performs no recursive ownership changes. Root's home, installed tools,
+and credential/configuration mounts under `/root/.pi/agent` remain available;
+those credential/configuration devices must retain `shift=true`.
 
 Normal arguments go to the container's `pi` command with the mounted project as
 its working directory. The special first arguments are:
@@ -238,9 +262,14 @@ its working directory. The special first arguments are:
 - `list`: runs `pi list` from `/workspace` and formats package names, paths, and
   available versions read from `package.json` with Node.js.
 
-The Incus CLI, suitable device permissions/ID-mapping support, and the configured
-instance with Pi installed must already exist. The helpers also use host tools
-such as `realpath`, `sha256sum`, `sed`, `cut`, and `grep`.
+`force-remove <project-id>` detaches the named workspace after you have checked
+that it has no live session. Pass the ID printed by the launcher, without the
+`piw-` prefix. It does not repair file ownership.
+
+The Incus CLI, `flock` (from `util-linux`), ID-mapping support, and the configured
+instance with Pi installed must already exist. The setup script also requires
+Python 3. The launcher uses host tools such as `realpath`, `sha256sum`, `sed`,
+`cut`, and `grep`.
 
 ## Codex module
 
@@ -265,29 +294,42 @@ but defines no Codex function or alias in Bash.
 
 ## Shared Incus lifecycle and safety
 
-Both Incus helpers use Zsh's local traps and cleanup functions. They are omitted
-entirely in Bash rather than attempting a partial Bash implementation.
+Both Incus helpers are defined only in Zsh; the modules can still be sourced in
+Bash. Pi runs its helper in a subshell, keeping its traps and lock descriptors
+private. An `EXIT` trap performs cleanup after completion or a handled signal.
+Codex uses its existing local traps and cleanup function.
 
-On the normal cleanup path, and through handlers for `INT`, `TERM`, and `HUP`,
-the helper attempts to:
+On normal completion, and through handlers for `INT`, `TERM`, and `HUP`, each
+helper attempts to remove its project disk device, count remaining workspaces
+for that agent, and stop the instance when none remain. Pi retains the agent or
+shell failure status; if that command succeeds but cleanup fails, the launcher
+returns a failure. Codex returns its agent or shell status on normal completion.
+A project already mounted in a running instance is rejected; a matching stale
+device on a stopped instance
+is removed before retrying. Different projects can share the same agent instance.
 
-1. Restore ownership within the mounted project using the project's root
-   directory ownership as the reference, without crossing filesystem boundaries.
-2. Remove its project disk device.
-3. Count remaining workspace devices for that agent and stop the instance if
-   none remain; otherwise report that it is still running.
+Ownership handling differs between the modules:
 
-The agent or shell exit status is returned on the normal completion path. A
-project already mounted in a running instance is rejected; a matching stale
-device on a stopped instance is removed before retrying. Different project
-mounts can share the same agent instance.
+| Behavior | Pi | Codex |
+| --- | --- | --- |
+| Workspace device | `shift=false` | `shift=true` |
+| Container root | Mapped to the configured host UID/GID | Uses the existing instance configuration |
+| Ownership after file creation | Host user immediately | Corrected during cleanup |
+| Recursive cleanup `chown` | None | Uses the project directory as ownership reference |
 
-These are shared-instance convenience helpers, not a guarantee of cleanup or
-isolation between sessions. Abrupt termination, command failures, or concurrent
-operations can leave resources requiring manual inspection. The mounted host
-project is writable by the agent, and cleanup changes ownership recursively;
-do not use projects requiring preservation of mixed file ownership without
-reviewing that behavior. Avoid concurrent operations on the same project.
+Pi serializes setup, mount registration, removal, and the final stop with a
+per-user `flock` at `${XDG_RUNTIME_DIR:-$HOME/.cache}/pi-incus/instance.lock`.
+The lock is released while Pi or its shell runs, so two projects can stay open
+at the same time. Setup requires every session to be closed and the instance
+stopped; the mapping remains fixed throughout concurrent sessions.
+
+These helpers share each instance's tools, credentials, and mounted projects.
+They do not isolate sessions from one another. Abrupt termination can leave
+resources requiring manual inspection. Pi's file ownership no longer depends
+on cleanup completing, but orphan devices may still need removal. Codex still
+changes ownership recursively at cleanup, including preexisting files; review
+its behavior before using projects with mixed owners. Avoid concurrent
+operations on the same project.
 
 ## Other files in this directory
 

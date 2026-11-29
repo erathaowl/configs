@@ -155,7 +155,7 @@ docker ps -a --filter "name=pi-sandbox-"
 
 ## Part II — Persistent Incus sandbox
 
-This setup keeps the sandbox filesystem persistent while exposing only the current host directory at `/workspace`. Pi configuration, extensions, skills, caches, and tools installed inside the container survive between runs. The image also installs Ruff.
+This setup uses one persistent, unprivileged Incus container for one host user. Pi runs as root inside it, mapped to that user on the host. Each session mounts its current project under `/ws/<name>-<hash>`. Pi configuration, extensions, skills, caches, and installed tools survive between runs. Different projects can run concurrently in the same instance.
 
 > The YAML below targets ARM64 (`aarch64`). On an `x86_64` host, use `architecture: x86_64` and `http://archive.ubuntu.com/ubuntu` as `source.url`.
 
@@ -163,7 +163,7 @@ This setup keeps the sandbox filesystem persistent while exposing only the curre
 
 ```bash
 sudo apt update
-sudo apt install -y incus debootstrap snapd
+sudo apt install -y incus debootstrap snapd zsh python3 util-linux
 sudo snap install distrobuilder --classic
 ```
 
@@ -171,10 +171,14 @@ Run Incus without `sudo`:
 
 ```bash
 sudo adduser "$USER" incus-admin
-newgrp incus-admin
 ```
 
-`incus-admin` grants full control over the Incus daemon.
+`incus-admin` grants full control over the Incus daemon. Sign out and sign
+in again so it becomes a supplementary group in your normal login session.
+Configure the mapping with your normal primary group: a temporary `newgrp
+incus-admin` shell changes `id -g` and would bind the instance to the wrong
+primary group. `flock`, supplied by `util-linux`, coordinates concurrent
+launcher and setup operations.
 
 ### 2. `pi-sandbox.yaml`
 
@@ -279,7 +283,7 @@ set -euo pipefail
 
 IMAGE_ALIAS="pi-sandbox"
 
-incus image alias delete "$IMAGE_ALIAS" 2>/dev/null || true
+incus image alias delete "local:$IMAGE_ALIAS" 2>/dev/null || true
 
 sudo distrobuilder build-incus \
     --type=unified \
@@ -297,15 +301,15 @@ chmod +x build.sh
 ### 4. Storage
 
 ```bash
-incus storage show pi-storage >/dev/null 2>&1 || \
-    incus storage create pi-storage dir
+incus storage show local:pi-storage >/dev/null 2>&1 || \
+    incus storage create local:pi-storage dir
 ```
 
 ### 5. Private NAT network
 
 ```bash
-incus network show pi-sandbox-net >/dev/null 2>&1 || \
-    incus network create pi-sandbox-net \
+incus network show local:pi-sandbox-net >/dev/null 2>&1 || \
+    incus network create local:pi-sandbox-net \
         ipv4.address=10.240.0.1/24 \
         ipv4.nat=true \
         ipv6.address=none
@@ -325,185 +329,317 @@ These rules allow DHCP, DNS, and forwarded/NAT traffic to the Internet.
 
 ### 7. Persistent instance
 
+Create the instance stopped, using the local Incus daemon:
+
 ```bash
-incus info pi-sandbox >/dev/null 2>&1 || \
-    incus launch pi-sandbox pi-sandbox \
+incus info local:pi-sandbox >/dev/null 2>&1 || \
+    incus init local:pi-sandbox local:pi-sandbox \
         --storage pi-storage \
         --network pi-sandbox-net
 ```
 
+For an existing instance, follow [Migration](#migration-of-an-existing-instance)
+before changing its configuration. The UID/GID mapping belongs to the instance;
+changing it requires a stop/start, but no image rebuild. The image architecture
+remains unchanged.
+
 ### 8. Host files
+
+Create `/etc/pi`, then place your existing credentials, prompt, and settings in
+these files before setting their permissions. Do not overwrite working credentials
+with empty placeholders.
 
 ```bash
 sudo install -d -m 700 /etc/pi
-sudo chmod 600 /etc/pi/auth.json
-sudo chmod 600 /etc/pi/APPEND_SYSTEM.md
-sudo chmod 600 /etc/pi/settings.json
+sudo chown root:root /etc/pi/auth.json /etc/pi/APPEND_SYSTEM.md /etc/pi/settings.json
+sudo chmod 600 /etc/pi/auth.json /etc/pi/APPEND_SYSTEM.md /etc/pi/settings.json
 ```
 
-Files:
+### 9. Credential and configuration mounts
 
-```text
-/etc/pi/auth.json
-/etc/pi/APPEND_SYSTEM.md
-/etc/pi/settings.json
-```
-
-### 9. Mounts
+For a new, stopped instance, add the following devices. An existing instance can
+keep these devices and their current contents.
 
 ```bash
-incus stop pi-sandbox 2>/dev/null || true
-```
-
-Dynamic workspace:
-
-```bash
-incus config device remove pi-sandbox workspace 2>/dev/null || true
-incus config device add \
-    pi-sandbox workspace disk \
-    source=/tmp \
-    path=/workspace \
-    shift=true
-```
-
-`auth.json`:
-
-```bash
-incus config device remove pi-sandbox pi-auth 2>/dev/null || true
-incus config device add \
-    pi-sandbox pi-auth disk \
+incus config device add local:pi-sandbox pi-auth disk \
     source=/etc/pi/auth.json \
     path=/root/.pi/agent/auth.json \
     shift=true
-```
 
-`APPEND_SYSTEM.md`:
-
-```bash
-incus config device remove pi-sandbox pi-append-system-prompt 2>/dev/null || true
-incus config device add \
-    pi-sandbox pi-append-system-prompt disk \
+incus config device add local:pi-sandbox pi-append-system-prompt disk \
     source=/etc/pi/APPEND_SYSTEM.md \
     path=/root/.pi/agent/APPEND_SYSTEM.md \
     shift=true
-```
 
-`settings.json`:
-
-```bash
-incus config device remove pi-sandbox pi-settings.json 2>/dev/null || true
-incus config device add \
-    pi-sandbox pi-settings.json disk \
+incus config device add local:pi-sandbox pi-settings.json disk \
     source=/etc/pi/settings.json \
     path=/root/.pi/agent/settings.json \
     shift=true
 ```
 
-### 10. Bash helper
+These devices keep `shift=true`: host files owned by root remain presented as
+root-owned files inside the container. Pi continues to read and update its state
+under `/root/.pi/agent`.
 
-Add to `~/.bashrc`:
+Project workspaces use a different mechanism. The launcher adds a temporary
+`piw-<name>-<hash>` disk with `shift=false` for each project at `/ws/<name>-<hash>`.
+There is no permanent host bind mount at `/workspace`; that directory remains
+inside the container for `pi list`.
+
+### 10. Configure the host user
+
+From the repository root, run the setup script as the normal host user who will
+run Pi:
 
 ```bash
-pi-sandbox () {
-    local instance="pi-sandbox"
-    local workspace
-    local exit_code
-
-    workspace="$(realpath -- "$PWD")"
-
-    if incus info "$instance" | grep --color=auto -q '^Status: RUNNING'; then
-        incus stop "$instance" || return 1
-    fi
-
-    incus config device set "$instance" workspace source="$workspace" || return 1
-    incus start "$instance" || return 1
-
-    if [[ "$1" == "shell" ]]; then
-        incus exec "$instance" --cwd /workspace -- bash
-    else
-        incus exec "$instance" --cwd /workspace -- pi "$@"
-    fi
-
-    exit_code=$?
-    incus stop "$instance"
-    return "$exit_code"
-}
+bash pi/configure-incus-user.sh
 ```
 
-Then:
+The script targets `local:pi-sandbox`, requires a stopped, unprivileged instance,
+and refuses remaining `piw-*` devices or the old `workspace` device. It also
+refuses root or `sudo` invocation and conflicting custom mappings.
+
+It configures container UID `0` to map to `id -u` on the host, and container GID
+`0` to map to `id -g`. UID and GID are handled separately. Setup validates the
+instance configuration. Before mounting a project, the launcher checks the active
+mapping through `/proc/self/uid_map` and `/proc/self/gid_map` inside the container.
+The mapping remains fixed during sessions for one host user. A changed host
+UID or primary GID requires a deliberate stopped-instance reconfiguration.
+Setup and launcher share a lifecycle lock at
+`${XDG_RUNTIME_DIR:-$HOME/.cache}/pi-incus/instance.lock`; the launcher releases
+it while Pi runs, allowing different projects to run concurrently.
+
+If the host uses `/etc/subuid` and `/etc/subgid`, the root account must be allowed
+to map these host IDs. When an allocation is missing, the script prints the exact
+`sudo usermod --add-subuids ... root` or `--add-subgids ... root` command and exits.
+Review and run the reported commands, then run the script again. Existing ranges
+must be preserved. An inconsistent host allocation setup must be corrected first.
+The script does not edit these host files itself.
+
+Before its first mapping change, the script saves the instance configuration in
+`${XDG_STATE_HOME:-$HOME/.local/state}/pi-incus/<timestamp>.<random>/pi-sandbox.yaml`
+with private permissions and prints the path. A repeated run with the same
+mapping is harmless. Configuration backups contain no copy of the instance
+filesystem or bind-mounted host files.
+
+### 11. Install the Zsh launcher
+
+The authoritative launcher is [bash/modules/pi.sh](../bash/modules/pi.sh).
+The Incus helper requires Zsh. The old `pi-sandbox` Bash function from earlier
+versions of this guide must be removed from your shell startup files.
+
+From the repository root, install the version matching this setup:
 
 ```bash
-source ~/.bashrc
+mkdir -p "$HOME/.config/aliases.d"
+install -m 644 bash/modules/pi.sh "$HOME/.config/aliases.d/pi.sh"
 ```
 
-### 11. Usage
+In Zsh, source it for the current session:
 
-```bash
+```zsh
+source "$HOME/.config/aliases.d/pi.sh"
+```
+
+The repository's core aliases load this module automatically; see the
+[shell configuration guide](../bash/readme.md). Once the matching version is on
+`main`, `aliases-install pi` also installs or updates it. Source the updated module
+in every open Zsh terminal, or start new terminals before using Pi.
+
+### 12. Usage and concurrent projects
+
+```zsh
 cd ~/projects/example
-pi-sandbox
+pi
+pi --help
+pi shell
+pi shell -lc 'pwd'
+pi list
 ```
 
-Arguments are forwarded to Pi:
+Pi and `pi shell` still run as root inside the unprivileged container. `apt`,
+global npm tools, the root home, and persistent extensions remain available.
+Files created as root in a project bind mount belong to the mapped host user.
+Existing files edited in place keep their owners; replacement files get the
+creator's owner. Setgid directories can determine the new file's group.
+This setup maps only your UID and primary GID; access through other host groups
+or ACL entries may require a separately reviewed mapping.
+
+Different projects can be opened in two terminals at the same time. Both use the
+same fixed mapping and share the container's tools, credentials, and mounted
+projects. The launcher runs in a Zsh subshell with private traps and lock file
+descriptors. Its `EXIT` cleanup removes its workspace and stops the instance after
+the last workspace is removed; signal handlers also exit through that cleanup.
+It performs no recursive `chown`. A Pi or shell failure retains its exit status;
+if the command succeeds and cleanup fails, the launcher returns a failure.
+
+An already-mounted project is rejected. After checking that a leftover mount has
+no live session, remove it with:
+
+```zsh
+pi force-remove example-a1b2c
+```
+
+Use the project ID reported by the launcher, without the `piw-` prefix. Force
+removal detaches that workspace and does not repair file ownership. Files left
+with unwanted owners by old sessions require a targeted, manual correction;
+review mixed ownership before changing anything recursively.
+
+### Migration of an existing instance
+
+Finish every Pi and `pi shell` session first. Inspect the instance and its devices:
 
 ```bash
-pi-sandbox --help
+incus info local:pi-sandbox
+incus config show local:pi-sandbox --expanded
 ```
 
-To open an interactive shell inside the same sandbox:
+Remove confirmed orphan devices explicitly with
+`incus config device remove local:pi-sandbox piw-<project-id>`.
+Stop the instance if it is still running, then keep it stopped throughout setup:
 
 ```bash
-pi-sandbox shell
+incus stop local:pi-sandbox
 ```
 
-### 12. Network verification
+Skip the stop command if it is already stopped. Before installing the new
+launcher, save the existing configuration, launcher, and external state:
 
 ```bash
-incus start pi-sandbox
-incus exec pi-sandbox -- ip -4 addr show eth0
-incus exec pi-sandbox -- ping -c 1 google.com
-incus exec pi-sandbox -- curl -I https://github.com
+migration_backup="$HOME/pi-incus-backup-$(date +%Y%m%d-%H%M%S)"
+install -d -m 700 "$migration_backup"
+incus config show local:pi-sandbox > "$migration_backup/pi-sandbox.yaml"
+cp -pL "$HOME/.config/aliases.d/pi.sh" "$migration_backup/pi.sh"
+sudo tar -C /etc -cpf "$migration_backup/etc-pi.tar" pi
+sudo chmod 600 "$migration_backup/etc-pi.tar"
+incus snapshot create local:pi-sandbox before-host-user-mapping
+printf 'Migration backup: %s\n' "$migration_backup"
 ```
 
-The container should receive an IPv4 address in `10.240.0.0/24`.
+If the old launcher was installed elsewhere, back up that file instead. The
+snapshot preserves the instance filesystem, including tools under `/root` and
+`/usr/local`. Host workspaces and `/etc/pi` are separate; the archive above covers
+`/etc/pi`. Keep the usual backups for project files. With the `dir` storage driver,
+a snapshot can require a full copy of the instance data.
+
+An older installation may still have a permanent device named `workspace` at
+`/workspace`. Check its source and path in the expanded configuration above.
+If it is the old project or `/tmp` bind mount from this guide, remove it:
+
+```bash
+incus config device remove local:pi-sandbox workspace
+```
+
+If that device is inherited from a profile, review the profile's users before
+changing it; setup refuses the inherited mount too. Keep the `pi-auth`,
+`pi-append-system-prompt`, and `pi-settings.json` devices with `shift=true`.
+
+Run `bash pi/configure-incus-user.sh` from the repository root, resolve any
+reported host allocation issue, and install/source the matching Zsh module as
+shown above. The next launch starts the container with the new mapping. This
+migration preserves the existing root home and installed tools.
+
+### Verify ownership before cleanup
+
+Use a temporary host directory. In the first Zsh terminal:
+
+```zsh
+test_dir="$(mktemp -d "$HOME/pi-ownership-test.XXXXXX")"
+printf 'Host test directory: %s\n' "$test_dir"
+cd "$test_dir"
+pi shell
+```
+
+Inside the container shell:
+
+```bash
+id
+printf 'first\n' > owner-check.txt
+printf 'second\n' >> owner-check.txt
+stat -c '%u:%g %n' owner-check.txt
+```
+
+Leave that shell open. In a second host terminal, substitute the printed path:
+
+```bash
+id -u
+id -g
+stat -c '%u:%g %n' /path/to/pi-ownership-test/owner-check.txt
+```
+
+The container reports `0:0` for a normal test directory. The host must report your
+UID and primary GID while the shell is still open. This check verifies that file
+ownership is correct at creation time.
+
+Open `pi shell` in another temporary project and repeat the check. Closing one
+session should keep the other usable; closing the final session should stop the
+instance. Also run Pi itself, ask it to create and edit a disposable file, and
+inspect the file on the host while Pi is still running. Check `pi list`, normal
+authentication, a settings update, and availability of `uv` and `ruff`. Verify
+credential updates when authentication refreshes; avoid printing credential
+contents. An interrupted session may leave a device to inspect, but its new files
+already have the mapped host owner.
+
+### Rollback
+
+Finish all sessions, remove confirmed leftover project devices, and stop the
+instance. Set `migration_backup` to the directory saved above, then restore the
+original instance configuration and the matching launcher:
+
+```bash
+incus config edit local:pi-sandbox < "$migration_backup/pi-sandbox.yaml"
+install -m 644 "$migration_backup/pi.sh" "$HOME/.config/aliases.d/pi.sh"
+```
+
+Open a fresh Zsh terminal before launching Pi. Restoring the saved configuration
+restores the previous `raw.idmap` value, including an empty value, and the previous
+instance devices. The next start applies that mapping. The setup script's own
+configuration backup can also be used with `incus config edit` if necessary.
+
+If the instance filesystem itself needs recovery, restore the saved snapshot
+while stopped with `incus snapshot restore local:pi-sandbox before-host-user-mapping`.
+This discards instance filesystem changes made since the snapshot. Restore
+`/etc/pi` from its separate archive only if those files also need recovery; a
+snapshot does not restore bind-mounted host files. Keep any new subordinate-ID
+allocations unless you have verified that no instance needs them.
+
+### Network verification
+
+```bash
+incus start local:pi-sandbox
+incus exec local:pi-sandbox -- ip -4 addr show eth0
+incus exec local:pi-sandbox -- curl -I https://github.com
+```
+
+The container should receive an IPv4 address in `10.240.0.0/24`. Run this check
+with the instance initially stopped and stop it afterward if no session is using
+it.
 
 ### Persistence and security
 
-The Incus root filesystem remains persistent:
+`/root/.pi/agent`, `/root/.local`, `/usr/local`, and `/opt` remain persistent.
+Container root maps to your ordinary host UID/GID. The container must remain
+unprivileged; leave `security.privileged` disabled and keep Docker/Incus sockets
+outside it. Project paths resolve on the local host because the setup and launcher
+explicitly target `local:pi-sandbox`.
 
-```text
-/root/.pi/agent
-/root/.local
-/usr/local
-/opt
-```
-
-The current project is mounted dynamically:
-
-```text
-Host $PWD
-    |
-    | disk + shift=true
-    v
-/workspace
-```
-
-Keep the container unprivileged, mount only the current project, and do not expose Docker/Incus sockets or attach the container directly to the physical LAN.
+Root inside the container retains administrative permissions there. Mapping it
+to a real host account gives it that account's identity wherever namespace and
+mount boundaries permit access. Concurrent sessions share the instance and can
+access each other's mounted projects. Use this setup for one trusted host user.
 
 ### Rebuild
 
-```bash
-incus delete pi-sandbox --force
-./build.sh
-
-incus launch pi-sandbox pi-sandbox \
-    --storage pi-storage \
-    --network pi-sandbox-net
-```
-
-After recreating the instance, reapply the `workspace`, `pi-auth`, `pi-append-system-prompt`, and `pi-settings.json` devices.
-
+Rebuilding the image is separate from changing the user mapping. Recreating the
+instance discards its installed tools and internal state unless restored from a
+backup. After an intentional recreation, reapply the credential devices, run
+`configure-incus-user.sh`, and use the current launcher. Workspace devices are
+created per session.
 
 ### Implementation references
 
-- Ruff installation: https://docs.astral.sh/ruff/installation/
-- uv tool installation: https://docs.astral.sh/uv/guides/tools/
+- [Incus custom ID maps](https://linuxcontainers.org/incus/docs/main/userns-idmap/#custom-idmaps)
+- [Incus disk devices and shifting](https://linuxcontainers.org/incus/docs/main/reference/devices_disk/)
+- [Incus instance backups](https://linuxcontainers.org/incus/docs/main/howto/instances_backup/)
+- [Ruff installation](https://docs.astral.sh/ruff/installation/)
+- [uv tool installation](https://docs.astral.sh/uv/guides/tools/)

@@ -26,6 +26,7 @@ alias rcpv='rsync -ahvWIU --no-owner --no-group --no-inc-recursive --info=flist,
 
 # Human readable filesizes
 alias df="df -h"
+alias dff="df | grep --color=never '^[/|F]'"
 alias du="du -h"
 
 # Some usefull network related aliases

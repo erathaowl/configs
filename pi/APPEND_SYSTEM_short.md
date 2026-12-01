@@ -1,3 +1,5 @@
+All dialogues must take place in Italian unless the user expressly requests that it be conducted in another language.
+
 # SCOPE
 Work only within the current working directory and its subdirectories unless explicitly authorized; resolved targets determine scope.
 System tools, runtimes, and installed dependencies MAY be used normally.

@@ -107,7 +107,7 @@ installing a tool such as `eza`, `batcat`, `veracrypt`, or `uv`.
 | `uvr`, `uvp`, `uvm` | Defined when `uv` is installed; run `uv run`, `uv run python`, and `uv run python manage.py`. |
 | `pycclean` | Recursively deletes Python `.pyc`/`.pyo` files and `__pycache__` directories below the current directory. There is no confirmation prompt. |
 | `docker-ps` | Lists all Docker containers in an ID/name/status table, highlighting running and exited containers. It remains in the core and needs Docker only when invoked. |
-| `lazygit "message" [-np]` | Interactive Git status/review/commit helper. Offers diff and per-file review prompts, then runs `git add .` and commits. By default it also pushes; `-np` skips the push. It can stage unrelated changes under the current directory, so inspect the working tree first. |
+| `lazygit "message" [-np]` | Interactive Git status/review/commit helper. Offers diff and per-file review prompts, then runs `git add .` and commits. After a successful push, it offers to create and push a tag, showing the latest local tag by creator date for reference. `-np` skips both the push and the tag prompt. It can stage unrelated changes under the current directory, so inspect the working tree first. |
 | `aliases-install <pi\|codex>` | Installs or updates one optional module, as described below. |
 
 To inspect the active definition of a command, use `type name` or `alias name`.

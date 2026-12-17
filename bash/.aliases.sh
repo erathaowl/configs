@@ -142,7 +142,7 @@ nano() {
     fi
 }
 
-# Lazy command to perform git status-add-commit and skippable push
+# Review and commit changes, then optionally push and tag.
 lazygit() {
     if [[ -n "${ZSH_VERSION:-}" ]]; then
         emulate -L zsh
@@ -257,6 +257,26 @@ lazygit() {
     if (( ! skip_push )); then
         git push || return 1
         printf '\033[7;32m     Pushed          \033[0m\n'
+
+        printf 'Create and push a tag? [y/N] '
+        IFS= read -r choice || choice=n
+        case "$choice" in
+            [yY]|[yY][eE][sS])
+                local last_tag tag_name branch remote
+                last_tag=$(git for-each-ref --sort=-creatordate --count=1 --format='%(refname:strip=2)' refs/tags) || return 1
+                printf 'Tag name (last tag: %s, Enter to skip): ' "${last_tag:-none}"
+                IFS= read -r tag_name || tag_name=''
+                if [[ -n "$tag_name" ]]; then
+                    # Match the push remote selected by a plain git push.
+                    branch=$(git symbolic-ref --short HEAD) || return 1
+                    remote=$(git config --get "branch.$branch.pushRemote" ||
+                        git config --get remote.pushDefault ||
+                        git config --get "branch.$branch.remote" || printf 'origin')
+                    git tag -- "$tag_name" || return 1
+                    git push -- "$remote" "refs/tags/$tag_name" || return 1
+                fi
+                ;;
+        esac
     else
         printf '\033[7;33m     Push skipped    \033[0m\n'
     fi
